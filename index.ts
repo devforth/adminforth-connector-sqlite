@@ -547,9 +547,16 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       return ret.lastInsertRowid;
     }
 
+    // better-sqlite3 binds every JS number as REAL, so a record id 0 sent by an API client as a number is compared
+    // with a TEXT primary key as '0.0' and matches nothing. Record ids are always bound as strings: SQLite casts
+    // them back to numbers for numeric primary keys.
+    getRecordByPrimaryKeyWithOriginalTypes(resource: AdminForthResource, id: string): Promise<any> {
+      return super.getRecordByPrimaryKeyWithOriginalTypes(resource, String(id));
+    }
+
     async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
       const columnsWithPlaceholders = Object.keys(newValues).map((col) => `${col} = ?`);
-      const values = [...Object.values(newValues), recordId];
+      const values = [...Object.values(newValues), String(recordId)];
       const q = `UPDATE ${resource.table} SET ${columnsWithPlaceholders} WHERE ${this.getPrimaryKey(resource)} = ?`;
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(values)}`);
       const query = this.client.prepare(q);
@@ -558,7 +565,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
 
     async deleteRecord({ resource, recordId }: { resource: AdminForthResource, recordId: any }): Promise<boolean> {
       const q = this.client.prepare(`DELETE FROM ${resource.table} WHERE ${this.getPrimaryKey(resource)} = ?`);
-      const res = await q.run(recordId);
+      const res = await q.run(String(recordId));
       return res.changes > 0;
     }
 
@@ -569,7 +576,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       const placeholders = recordIds.map(() => '?').join(',');
       const q = this.client.prepare(`DELETE FROM ${resource.table} WHERE ${this.getPrimaryKey(resource)} IN (${placeholders})`);
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(recordIds)}`);
-      const res = await q.run(...recordIds);
+      const res = await q.run(...recordIds.map(String));
       return res.changes ?? 0;
     }
 
