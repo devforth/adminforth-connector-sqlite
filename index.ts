@@ -7,6 +7,12 @@ import { dbLogger, afLogger, checkIfFieldIsInsideResourceColumns } from 'adminfo
 
 type AnyRow = Record<string, any>;
 
+// INTEGER past 2^53 stays the exact string, a JS number would round it
+function integerValue(value: bigint): number | string {
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : String(value);
+}
+
 class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
 
   async setupClient(url: string): Promise<void> {
@@ -480,7 +486,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       const orderBy = sort.length ? `ORDER BY ${sort.map((s: IAdminForthSort) => `${s.field} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
       
       const q = `SELECT ${selectedColumns} FROM ${tableName} ${where} ${orderBy} LIMIT ? OFFSET ?`;
-      const stmt = this.client.prepare(q);
+      const stmt = this.client.prepare(q).safeIntegers(true);
       const d = [...filterValues, limit, offset];
 
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(d)}`);
@@ -489,7 +495,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       return rows.map((row: AnyRow) => {
         const newRow: AnyRow = {};
         for (const [key, value] of Object.entries(row)) {
-          newRow[key] = value;
+          newRow[key] = typeof value === 'bigint' ? integerValue(value) : value;
         }
         return newRow;
       })
