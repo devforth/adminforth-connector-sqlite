@@ -172,7 +172,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         if (!value) {
           return null;
         }
-        return dayjs(value).toISOString().split('T')[0];
+        return /^\d{4}-\d{2}-\d{2}/.exec(value)?.[0] ?? dayjs(value).toISOString().split('T')[0];
 
       } else if (field.type == AdminForthDataTypes.BOOLEAN) {
         return value === null ? null : !!value;
