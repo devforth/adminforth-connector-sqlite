@@ -309,6 +309,8 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         // Handle IS_EMPTY and IS_NOT_EMPTY operators - no params needed
         if (filter.operator == AdminForthFilterOperators.IS_EMPTY || filter.operator == AdminForthFilterOperators.IS_NOT_EMPTY) {
           return [];
+        } else if (filter.operator == AdminForthFilterOperators.NE && filter.value === null) {
+          return [];
         } else if (filter.operator == AdminForthFilterOperators.LIKE || filter.operator == AdminForthFilterOperators.ILIKE) {
           return [`%${filter.value}%`];
         } else if (filter.operator == AdminForthFilterOperators.IN || filter.operator == AdminForthFilterOperators.NIN) {
@@ -423,7 +425,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
           if (groupByRule.type === 'date_trunc') {
             const g = groupByRule as IGroupByDateTrunc;
             const col = resource.dataSourceColumns.find(c => c.name === g.field);
-            values[alias] = this._dateGroupKey(row[g.field], col?._underlineType ?? 'varchar', g.truncation, g.timezone ?? 'UTC');
+            values[alias] = row[g.field] ? this._dateGroupKey(row[g.field], col?._underlineType ?? 'varchar', g.truncation, g.timezone ?? 'UTC') : null;
           } else {
             values[alias] = row[(groupByRule as IGroupByField).field];
           }
