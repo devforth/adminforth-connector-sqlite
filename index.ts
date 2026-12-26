@@ -160,7 +160,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         }
         if (field._underlineType == 'timestamp' || field._underlineType == 'int') {
           return dayjs.unix(+value).toISOString();
-        } else if (field._underlineType == 'varchar') {
+        } else if (field._underlineType == 'varchar' || field._underlineType == 'text') {
           return dayjs(value).toISOString();
         } else if (field._underlineType == 'datetime') {
           return dayjs(value).toISOString();
@@ -445,7 +445,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
           switch (rule.operation) {
             case 'count':  result[alias] = rows.length; break;
             case 'count_distinct': result[alias] = new Set(values).size; break;
-            case 'sum':    result[alias] = nums.reduce((s, v) => s + v, 0); break;
+            case 'sum':    result[alias] = nums.length ? nums.reduce((s, v) => s + v, 0) : null; break;
             case 'avg':    result[alias] = nums.reduce((s, x) => s + x, 0) / nums.length; break;
             case 'min':    result[alias] = Math.min(...nums); break;
             case 'max':    result[alias] = Math.max(...nums); break;
