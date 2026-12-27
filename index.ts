@@ -425,7 +425,10 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
           if (groupByRule.type === 'date_trunc') {
             const g = groupByRule as IGroupByDateTrunc;
             const col = resource.dataSourceColumns.find(c => c.name === g.field);
-            values[alias] = row[g.field] ? this._dateGroupKey(row[g.field], col?._underlineType ?? 'varchar', g.truncation, g.timezone ?? 'UTC') : null;
+            // a date is the same day in every time zone
+            const isDate = col?.type === AdminForthDataTypes.DATE || (col as any)?._baseTypeDebug === 'date';
+            const value = (isDate && /^\d{4}-\d{2}-\d{2}/.exec(row[g.field])?.[0]) || row[g.field];
+            values[alias] = value ? this._dateGroupKey(value, col?._underlineType ?? 'varchar', g.truncation, isDate ? 'UTC' : g.timezone ?? 'UTC') : null;
           } else {
             values[alias] = row[(groupByRule as IGroupByField).field];
           }
