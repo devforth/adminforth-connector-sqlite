@@ -334,10 +334,12 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       return filter.subFilters.length ? `WHERE ${this.getFilterString(filter)}` : '';
     }
 
-    private _dateGroupKey(rawValue: any, underlineType: string, truncation: string, timezone: string): string {
+    private _dateGroupKey(rawValue: any, underlineType: string, truncation: string, timezone: string): string | null {
       const date = (underlineType === 'timestamp' || underlineType === 'int')
         ? new Date(Number(rawValue) * 1000)
         : new Date(rawValue);
+      // a stored value that is no date in any form counts as empty and does not break the whole result
+      if (isNaN(date.getTime()) && isNaN(Date.parse(rawValue))) return null;
 
       const fmt = (opts: Intl.DateTimeFormatOptions) =>
         new Intl.DateTimeFormat('en', { timeZone: timezone, ...opts }).formatToParts(date);
