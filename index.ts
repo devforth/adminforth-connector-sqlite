@@ -4,6 +4,7 @@ import { IAdminForthSort } from 'adminforth';
 import dayjs from 'dayjs';
 import { AdminForthDataTypes,  AdminForthFilterOperators, AdminForthSortDirections } from 'adminforth';
 import { dbLogger, afLogger, checkIfFieldIsInsideResourceColumns } from 'adminforth';
+import type { SqlDialect } from 'adminforth';
 
 type AnyRow = Record<string, any>;
 
@@ -13,7 +14,21 @@ function integerValue(value: bigint): number | string {
   return Number.isSafeInteger(number) ? number : String(value);
 }
 
+const strictDialect: SqlDialect = {
+  placeholder: () => '?',
+  quoteIdentifier: (name) => `"${name.replaceAll('"', '""')}"`,
+  // LIKE of SQLite ignores letter case
+  like: (field, _pattern, text) => `instr(${field}, ${text()}) > 0`,
+  ilike: (field, pattern) => `${field} LIKE ${pattern()} ESCAPE '\\'`,
+  // json_each gives 1 for true
+  containsAny: (field, items, _column, bind) => `EXISTS (
+    SELECT 1 FROM (SELECT ${field} AS list) AS src, json_each(CASE WHEN json_valid(src.list) THEN src.list END) AS item
+    WHERE (item.value, item.type IN ('true', 'false')) IN (SELECT value, type IN ('true', 'false') FROM json_each(${bind(JSON.stringify(items))}))
+  )`,
+};
+
 class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthDataSourceConnector {
+  supportsStrictFilters = true;
 
   async setupClient(url: string): Promise<void> {
     this.client = betterSqlite3(url.replace('sqlite://', ''));
@@ -334,6 +349,14 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       return filter.subFilters.length ? `WHERE ${this.getFilterString(filter)}` : '';
     }
 
+    whereClauseAndValues(filters: IAdminForthAndOrFilter, resource: AdminForthResource): { where: string, filterValues: any[] } {
+      if (this.strictFilters) {
+        const { sql, params } = this.compileSqlFilter(filters, resource, strictDialect);
+        return { where: `WHERE ${sql}`, filterValues: params };
+      }
+      return { where: this.whereClause(filters), filterValues: this.getFilterParams(filters) };
+    }
+
     private _dateGroupKey(rawValue: any, underlineType: string, truncation: string, timezone: string): string | null {
       const date = (underlineType === 'timestamp' || underlineType === 'int')
         ? new Date(Number(rawValue) * 1000)
@@ -375,8 +398,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       groupBy?: IGroupByRule | IGroupByRule[],
     }): Promise<Array<{ group?: string, [key: string]: any }>> {
       const tableName = resource.table;
-      const where = this.whereClause(filters);
-      const filterValues = this.getFilterParams(filters);
+      const { where, filterValues } = this.whereClauseAndValues(filters, resource);
       const groupByRules = this.normalizeGroupByRules(groupBy);
 
       if (groupByRules.every(g => g.type === 'field')) {
@@ -482,9 +504,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       const selectedColumns = (columns ?? resource.dataSourceColumns).map((col: AdminForthResourceColumn) => col.name).join(', ');
       const tableName = resource.table;
 
-      const where = this.whereClause(filters);
-
-      const filterValues = this.getFilterParams(filters);
+      const { where, filterValues } = this.whereClauseAndValues(filters, resource);
 
       if (sort.some(s => !checkIfFieldIsInsideResourceColumns(s.field, resource))) {
         throw new Error(`Invalid sort field: ${sort.find(s => !checkIfFieldIsInsideResourceColumns(s.field, resource))?.field}`);
@@ -520,8 +540,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         normalizedFilters = filterValidation.normalizedFilters as IAdminForthAndOrFilter;
       }
       const tableName = resource.table;
-      const where = this.whereClause(normalizedFilters as IAdminForthAndOrFilter);
-      const filterValues = this.getFilterParams(normalizedFilters as IAdminForthAndOrFilter);
+      const { where, filterValues } = this.whereClauseAndValues(normalizedFilters as IAdminForthAndOrFilter, resource);
       const q = `SELECT COUNT(*) FROM ${tableName} ${where}`;
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(filterValues)}`);
       const totalStmt = this.client.prepare(q);
