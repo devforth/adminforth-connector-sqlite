@@ -5,7 +5,7 @@
   "types": "dist/index.d.ts",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.14.0"
   },
   "homepage": "https://adminforth.dev/docs/tutorial/Plugins/connector-sqlite/",
   "repository": {

@@ -14,9 +14,21 @@ function integerValue(value: bigint): number | string {
   return Number.isSafeInteger(number) ? number : String(value);
 }
 
+const quote = (name: string) => `"${name.replaceAll('"', '""')}"`;
+// the config can hold main.table or a name that is quoted already
+const quoteTable = (name: string) => /(^|\.)\s*["`[]/.test(name) ? name : name.split('.').map((part) => quote(part.trim())).join('.');
+
+// SQLite writes a time as text in UTC and without a time zone, JavaScript would read it as local time
+// (the form with T comes first: with a space the year 0001 becomes 2001)
+const withUtcZone = (value: any) => (/^\d{4}-\d{2}-\d{2} [\d:.]+$/.test(value)
+  && [`${value.replace(' ', 'T')}Z`, `${value}Z`].find((text) => !isNaN(Date.parse(text)))) || value;
+
+// TIMESTAMP holds unix seconds if the panel wrote it, and text if the app or DEFAULT CURRENT_TIMESTAMP did
+const timestampValue = (value: any) => isNaN(+value) ? withUtcZone(value) : +value * 1000;
+
 const strictDialect: SqlDialect = {
   placeholder: () => '?',
-  quoteIdentifier: (name) => `"${name.replaceAll('"', '""')}"`,
+  quoteIdentifier: quote,
   // LIKE of SQLite ignores letter case
   like: (field, _pattern, text) => `instr(${field}, ${text()}) > 0`,
   ilike: (field, pattern) => `${field} LIKE ${pattern()} ESCAPE '\\'`,
@@ -31,6 +43,10 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
   supportsStrictFilters = true;
 
   async setupClient(url: string): Promise<void> {
+    // better-sqlite3 needs Node-API 10, on an older Node it crashes the process without a message
+    if (Number(process.versions.napi) < 10) {
+      throw new Error(`SQLite connector does not work on Node.js ${process.versions.node}. Please use Node.js 22.14+, 24, or 26.`);
+    }
     this.client = betterSqlite3(url.replace('sqlite://', ''));
     this.client.aggregate('median', {
       start: (): number[] => [],
@@ -55,17 +71,18 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
     return rows.map((row: AnyRow) => row.name);
   }
   async getAllColumnsInTable(tableName: string): Promise<Array<{ name: string; sampleValue?: any }>> {
-    const stmt = this.client.prepare(`PRAGMA table_info(${tableName});`);
-    const columns = stmt.all() as AnyRow[];
+    // table_info leaves generated columns out, hidden = 1 are internal columns of virtual tables
+    const stmt = this.client.prepare(`PRAGMA table_xinfo(${quoteTable(tableName)});`);
+    const columns = (stmt.all() as AnyRow[]).filter((c) => c.hidden !== 1);
   
     const orderByField = columns.find((c: AnyRow) => ['created_at', 'id'].includes(c.name))?.name;
   
     let sampleRow: AnyRow = {};
     if (orderByField) {
-      const rowStmt = this.client.prepare(`SELECT * FROM ${tableName} ORDER BY ${orderByField} DESC LIMIT 1`);
+      const rowStmt = this.client.prepare(`SELECT * FROM ${quoteTable(tableName)} ORDER BY ${orderByField} DESC LIMIT 1`);
       sampleRow = rowStmt.get() || {};
     } else {
-      const rowStmt = this.client.prepare(`SELECT * FROM ${tableName} LIMIT 1`);
+      const rowStmt = this.client.prepare(`SELECT * FROM ${quoteTable(tableName)} LIMIT 1`);
       sampleRow = rowStmt.get() || {};
     }
   
@@ -93,7 +110,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       const parentResource = config.resources.find(r => r.resourceId === cascadeColumn.foreignResource.resourceId);
       if (!parentResource) return false;
 
-      const fkStmt = this.client.prepare(`PRAGMA foreign_key_list(${resource.table})`);
+      const fkStmt = this.client.prepare(`PRAGMA foreign_key_list(${quoteTable(resource.table)})`);
       const fkRows = await fkStmt.all() as AnyRow[];
       const fkMap: { [colName: string]: boolean } = {};
       fkRows.forEach((fk: AnyRow) => { fkMap[fk.from] = fk.on_delete?.toUpperCase() === 'CASCADE'; });
@@ -111,9 +128,10 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
     async discoverFields(resource: AdminForthResource, config: AdminForthConfig): Promise<{[key: string]: AdminForthResourceColumn}> {
 
         const tableName = resource.table;
-        const stmt = this.client.prepare(`PRAGMA table_info(${tableName})`);
+        const stmt = this.client.prepare(`PRAGMA table_xinfo(${quoteTable(tableName)})`);
         const rows = await stmt.all() as AnyRow[];       
         await this.hasSQLiteCascadeFk(resource, config);
+        const hasTriggers = !!this.client.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = lower(?) AND sql LIKE '%insert%'`).get(tableName.replace(/["`[\]]/g, ''));
         const fieldTypes: Record<string, any> = {};
         rows.forEach((row: AnyRow) => {
           const field: any = {};
@@ -148,7 +166,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
             field._underlineType = 'real';
           } else if (baseType == 'timestamp') {
             field.type = AdminForthDataTypes.DATETIME;
-            field._underlineType = 'timestamp';
+            field._underlineType = this.timestampStorage(tableName, row);
           } else if (baseType == 'boolean') {
             field.type = AdminForthDataTypes.BOOLEAN;
             field._underlineType = 'boolean';
@@ -161,11 +179,32 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
           field._baseTypeDebug = baseType;
           field.required = row.notnull == 1;
           field.primaryKey = row.pk == 1;
+          // SQLite stores NULL even in a key column, except for the rowid. A trigger may replace it
+          field._storesNull = !row.notnull && !(row.pk && baseType === 'integer') && !hasTriggers;
 
           field.default = row.dflt_value;
-          fieldTypes[row.name] = field
+          if (row.hidden) {
+            field._isGenerated = true;
+            field.required = false;
+          }
+          if (row.hidden !== 1) {
+            fieldTypes[row.name] = field
+          }
         });
         return fieldTypes;
+    }
+
+    // filters and new values must have the form of the stored ones, SQLite sorts every number before every text
+    private timestampStorage(tableName: string, column: AnyRow): string {
+      const name = quote(column.name);
+      const stored = this.client.prepare(`SELECT ${name} FROM (SELECT ${name} FROM ${quoteTable(tableName)} LIMIT 1000) WHERE ${name} != '' LIMIT 1`).pluck().get();
+      if (stored === undefined) {
+        return /^(current_timestamp|datetime\()/i.test(column.dflt_value ?? '') ? 'timestamp_text' : 'timestamp';
+      }
+      if (!isNaN(+stored)) {
+        return 'timestamp';
+      }
+      return String(stored).includes('T') ? 'timestamp_iso' : 'timestamp_text';
     }
 
     getFieldValue(field: AdminForthResourceColumn, value: any): any {
@@ -173,8 +212,8 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         if (!value) {
           return null;
         }
-        if (field._underlineType == 'timestamp' || field._underlineType == 'int') {
-          return dayjs.unix(+value).toISOString();
+        if (field._underlineType?.startsWith('timestamp') || field._underlineType == 'int') {
+          return dayjs(timestampValue(value)).toISOString();
         } else if (field._underlineType == 'varchar' || field._underlineType == 'text') {
           return dayjs(value).toISOString();
         } else if (field._underlineType == 'datetime') {
@@ -211,7 +250,9 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         if (field._underlineType == 'timestamp' || field._underlineType == 'int') {
           // value is iso string now, convert to unix timestamp
           return dayjs(value).unix();
-        } else if (field._underlineType == 'varchar') {
+        } else if (field._underlineType == 'timestamp_text') {
+          return dayjs(withUtcZone(value)).toISOString().slice(0, 19).replace('T', ' ');
+        } else if (field._underlineType == 'varchar' || field._underlineType == 'timestamp_iso') {
           // value is iso string now, convert to unix timestamp
           return dayjs(value).toISOString();
         } else {
@@ -263,14 +304,14 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       if ((filter as IAdminForthSingleFilter).field) {
         // Field-to-field comparison support
         if ((filter as IAdminForthSingleFilter).rightField) {
-          const left = (filter as IAdminForthSingleFilter).field;
-          const right = (filter as IAdminForthSingleFilter).rightField;
+          const left = quote((filter as IAdminForthSingleFilter).field as string);
+          const right = quote((filter as IAdminForthSingleFilter).rightField as string);
           const operator = this.OperatorsMap[filter.operator as keyof typeof this.OperatorsMap];
           return `${left} ${operator} ${right}`;
         }
         // filter is a Single filter
         let placeholder = '?';
-        let field = (filter as IAdminForthSingleFilter).field;
+        let field = quote((filter as IAdminForthSingleFilter).field as string);
         let operator = this.OperatorsMap[filter.operator as keyof typeof this.OperatorsMap];
         
         // Handle IS_EMPTY and IS_NOT_EMPTY operators
@@ -280,7 +321,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
           placeholder = `(${filter.value.map(() => '?').join(', ')})`;
         } else if (filter.operator == AdminForthFilterOperators.ILIKE) {
           placeholder = `LOWER(?)`;
-          field = `LOWER(${filter.field})`;
+          field = `LOWER(${field})`;
           operator = 'LIKE';
         } else if (filter.operator == AdminForthFilterOperators.NE) {
           if (filter.value === null) {
@@ -358,8 +399,8 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
     }
 
     private _dateGroupKey(rawValue: any, underlineType: string, truncation: string, timezone: string): string | null {
-      const date = (underlineType === 'timestamp' || underlineType === 'int')
-        ? new Date(Number(rawValue) * 1000)
+      const date = (underlineType.startsWith('timestamp') || underlineType === 'int')
+        ? new Date(timestampValue(rawValue))
         : new Date(rawValue);
       // a stored value that is no date in any form counts as empty and does not break the whole result
       if (isNaN(date.getTime()) && isNaN(Date.parse(rawValue))) return null;
@@ -424,7 +465,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
           }
         }
 
-        let query = `SELECT ${selectParts.join(', ')} FROM ${tableName} ${where}`;
+        let query = `SELECT ${selectParts.join(', ')} FROM ${quoteTable(tableName)} ${where}`;
         if (groupExprs.length) query += ` GROUP BY ${groupExprs.join(', ')} ORDER BY ${groupExprs.join(', ')} ASC`;
         dbLogger.trace(`🪲📜 SQLITE AGG Q: ${query}, params: ${JSON.stringify(filterValues)}`);
         return this.client.prepare(query).all([...filterValues]);
@@ -436,7 +477,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         if (rule.field) neededFields.add(rule.field);
       }
       const selectCols = [...neededFields].map(f => `"${f}"`).join(', ');
-      const rawQuery = `SELECT ${selectCols} FROM ${tableName} ${where}`;
+      const rawQuery = `SELECT ${selectCols} FROM ${quoteTable(tableName)} ${where}`;
       dbLogger.trace(`🪲📜 SQLITE AGG RAW Q: ${rawQuery}, params: ${JSON.stringify(filterValues)}`);
       const rawRows: any[] = this.client.prepare(rawQuery).all([...filterValues]);
 
@@ -463,23 +504,26 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         groups.get(key)!.push(row);
       }
 
+      // the order of MIN and MAX in SQLite: numbers come before texts
+      const isLess = (a: any, b: any) => typeof a === 'string' ? typeof b === 'string' && a < b : typeof b === 'string' || a < b;
       const results: Array<{ [key: string]: any }> = [];
       for (const [groupKey, rows] of groups) {
         const result: { [key: string]: any } = { ...groupValues.get(groupKey) };
         for (const [alias, rule] of Object.entries(aggregations)) {
           const values = rule.field ? rows.map(r => r[rule.field!]).filter(v => v !== null && v !== undefined) : [];
           const nums = values.map(v => Number(v));
+          const comparable = nums.some(Number.isNaN) ? values : nums;
           switch (rule.operation) {
             case 'count':  result[alias] = rows.length; break;
             case 'count_distinct': result[alias] = new Set(values).size; break;
             case 'sum':    result[alias] = nums.length ? nums.reduce((s, v) => s + v, 0) : null; break;
-            case 'avg':    result[alias] = nums.reduce((s, x) => s + x, 0) / nums.length; break;
-            case 'min':    result[alias] = Math.min(...nums); break;
-            case 'max':    result[alias] = Math.max(...nums); break;
+            case 'avg':    result[alias] = nums.length ? nums.reduce((s, x) => s + x, 0) / nums.length : null; break;
+            case 'min':    result[alias] = comparable.reduce((min, v) => isLess(v, min) ? v : min, comparable[0] ?? null); break;
+            case 'max':    result[alias] = comparable.reduce((max, v) => isLess(max, v) ? v : max, comparable[0] ?? null); break;
             case 'median': {
               const sorted = nums.slice().sort((a, b) => a - b);
               const mid = Math.floor(sorted.length / 2);
-              result[alias] = sorted.length % 2 === 0
+              result[alias] = !sorted.length ? null : sorted.length % 2 === 0
                 ? (sorted[mid - 1] + sorted[mid]) / 2
                 : sorted[mid];
               break;
@@ -501,7 +545,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       filters: IAdminForthAndOrFilter,
       columns?: AdminForthResourceColumn[],
     }): Promise<any[]> {
-      const selectedColumns = (columns ?? resource.dataSourceColumns).map((col: AdminForthResourceColumn) => col.name).join(', ');
+      const selectedColumns = (columns ?? resource.dataSourceColumns).map((col: AdminForthResourceColumn) => quote(col.name)).join(', ');
       const tableName = resource.table;
 
       const { where, filterValues } = this.whereClauseAndValues(filters, resource);
@@ -510,9 +554,9 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         throw new Error(`Invalid sort field: ${sort.find(s => !checkIfFieldIsInsideResourceColumns(s.field, resource))?.field}`);
       }
 
-      const orderBy = sort.length ? `ORDER BY ${sort.map((s: IAdminForthSort) => `${s.field} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
+      const orderBy = sort.length ? `ORDER BY ${sort.map((s: IAdminForthSort) => `${quote(s.field)} ${this.SortDirectionsMap[s.direction]}`).join(', ')}` : '';
       
-      const q = `SELECT ${selectedColumns} FROM ${tableName} ${where} ${orderBy} LIMIT ? OFFSET ?`;
+      const q = `SELECT ${selectedColumns} FROM ${quoteTable(tableName)} ${where} ${orderBy} LIMIT ? OFFSET ?`;
       const stmt = this.client.prepare(q).safeIntegers(true);
       const d = [...filterValues, limit, offset];
 
@@ -541,7 +585,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       }
       const tableName = resource.table;
       const { where, filterValues } = this.whereClauseAndValues(normalizedFilters as IAdminForthAndOrFilter, resource);
-      const q = `SELECT COUNT(*) FROM ${tableName} ${where}`;
+      const q = `SELECT COUNT(*) FROM ${quoteTable(tableName)} ${where}`;
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(filterValues)}`);
       const totalStmt = this.client.prepare(q);
       return +totalStmt.get([...filterValues])['COUNT(*)'];
@@ -551,7 +595,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
       const tableName = resource.table;
       const result: { [key: string]: { min: any, max: any } } = {};
       await Promise.all(columns.map(async (col) => {
-        const stmt = await this.client.prepare(`SELECT MIN(${col.name}) as min, MAX(${col.name}) as max FROM ${tableName}`);
+        const stmt = await this.client.prepare(`SELECT MIN(${quote(col.name)}) as min, MAX(${quote(col.name)}) as max FROM ${quoteTable(tableName)}`);
         const { min, max } = stmt.get();
         result[col.name] = {
           min, max,
@@ -570,9 +614,15 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         throw new Error(`Invalid column name: ${unknownColumn}`);
       }
 
+      const emptyKey = resource.dataSourceColumns.find((col: any) => col.primaryKey && col._storesNull
+        && (record[col.name] === null || (record[col.name] === undefined && col.default == null)));
+      if (emptyKey) {
+        throw new Error(`NOT NULL constraint failed: ${tableName}.${emptyKey.name}`);
+      }
+
       const placeholders = columns.map(() => '?').join(', ');
       const values = columns.map((colName) => record[colName]);
-      const sql = `INSERT INTO ${tableName} (${columns.join(', ')}) VALUES (${placeholders})`;
+      const sql = `INSERT INTO ${quoteTable(tableName)} ${columns.length ? `(${columns.map(quote).join(', ')}) VALUES (${placeholders})` : 'DEFAULT VALUES'}`;
       const q = this.client.prepare(sql);
       dbLogger.trace(`🪲📜 SQLITE Q: ${sql}, values: ${JSON.stringify(values)}`);
       const ret = await q.run(values);
@@ -587,16 +637,16 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
     }
 
     async updateRecordOriginalValues({ resource, recordId, newValues }: { resource: AdminForthResource, recordId: any, newValues: any }) {
-      const columnsWithPlaceholders = Object.keys(newValues).map((col) => `${col} = ?`);
+      const columnsWithPlaceholders = Object.keys(newValues).map((col) => `${quote(col)} = ?`);
       const values = [...Object.values(newValues), String(recordId)];
-      const q = `UPDATE ${resource.table} SET ${columnsWithPlaceholders} WHERE ${this.getPrimaryKey(resource)} = ?`;
+      const q = `UPDATE ${quoteTable(resource.table)} SET ${columnsWithPlaceholders} WHERE ${quote(this.getPrimaryKey(resource))} = ?`;
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(values)}`);
       const query = this.client.prepare(q);
       await query.run(values);
     }
 
     async deleteRecord({ resource, recordId }: { resource: AdminForthResource, recordId: any }): Promise<boolean> {
-      const q = this.client.prepare(`DELETE FROM ${resource.table} WHERE ${this.getPrimaryKey(resource)} = ?`);
+      const q = this.client.prepare(`DELETE FROM ${quoteTable(resource.table)} WHERE ${quote(this.getPrimaryKey(resource))} = ?`);
       const res = await q.run(String(recordId));
       return res.changes > 0;
     }
@@ -606,7 +656,7 @@ class SQLiteConnector extends AdminForthBaseConnector implements IAdminForthData
         return 0;
       }
       const placeholders = recordIds.map(() => '?').join(',');
-      const q = this.client.prepare(`DELETE FROM ${resource.table} WHERE ${this.getPrimaryKey(resource)} IN (${placeholders})`);
+      const q = this.client.prepare(`DELETE FROM ${quoteTable(resource.table)} WHERE ${quote(this.getPrimaryKey(resource))} IN (${placeholders})`);
       dbLogger.trace(`🪲📜 SQLITE Q: ${q}, params: ${JSON.stringify(recordIds)}`);
       const res = await q.run(...recordIds.map(String));
       return res.changes ?? 0;
